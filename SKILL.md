@@ -8,144 +8,251 @@ license: Proprietary
 
 ## Overview
 
-This skill helps Claude automatically detect and use the correct conda virtual environment when executing Python files. Instead of guessing or using the base environment, Claude follows a priority-based detection algorithm to find the right environment for each project, then runs Python using `conda run` for safe, non-interactive execution.
+This skill helps Claude automatically detect and use the correct conda virtual environment when executing Python files. It follows a priority-based detection algorithm, then runs Python via `conda run` for safe, non-interactive execution across Windows, Linux, and macOS.
 
 ## When to Use This Skill
 
-This skill should be activated whenever:
-- You need to run or execute a Python file (`python script.py`, `python -m module`, etc.)
-- The user asks about conda environments or virtual environments
-- A Python script fails with import errors that suggest the wrong environment is active
-- The user mentions Anaconda, Miniconda, or conda in the context of running code
-- You are asked to install packages or check Python version in a project
+Activate whenever:
+- You need to run a Python file or Jupyter notebook (`.ipynb`)
+- The user asks about conda/virtual environments or mentions Anaconda, Miniconda, Mamba, Micromamba
+- A Python script fails with import errors suggesting the wrong environment
+- You are asked to install packages or check Python version
 
-## Environment Detection Algorithm
+---
 
-Before executing any Python file, follow this detection order and **stop at the first match**:
+## Step 1 — Detect the conda tool
 
-### Priority 1: `.claude/conda-env` file (Highest Priority)
-
-Check if `{project_dir}/.claude/conda-env` exists.
+Run the detection script first. It handles all platforms and shells automatically:
 
 ```bash
-# Read the file — it contains just the environment name
-cat .claude/conda-env
-# Example output: myenv
+python ~/.claude/skills/anaconda/scripts/detect_conda_env.py --project-dir /path/to/project
 ```
 
-If found, use the environment name from this file. This is the explicit, project-level override.
+The JSON output includes `conda_executable`, `platform`, `shell`, `suggested_command`, and `suggested_fix`.
 
-### Priority 2: `environment.yml`
+### Tool preference: micromamba > mamba > conda
 
-Check if `{project_dir}/environment.yml` exists and parse the `name:` field.
+The script checks PATH first, then falls back to common installation paths per platform:
 
-```yaml
-# environment.yml
-name: myenv        # <-- use this as the environment name
-channels:
-  - defaults
-dependencies:
-  - python=3.11
-  - numpy
+| Platform | Common paths searched |
+|---|---|
+| **Windows** | `%USERPROFILE%\anaconda3\Scripts\`, `%USERPROFILE%\miniconda3\Scripts\`, `%ProgramData%\miniforge3\Scripts\`, `%LOCALAPPDATA%\micromamba\` |
+| **macOS** | `~/anaconda3/bin/`, `~/miniconda3/bin/`, `/opt/homebrew/*/bin/` (Apple Silicon), `/opt/miniconda3/bin/` |
+| **Linux** | `~/anaconda3/bin/`, `~/miniconda3/bin/`, `/opt/conda/bin/`, `~/.local/bin/` (micromamba) |
+
+If the tool is found off-PATH, the script returns its full path — use that exact path in commands.
+
+---
+
+## Step 2 — Detect the environment
+
+Detection priority (stop at first match):
+
+| Priority | Source | Key field |
+|---|---|---|
+| 1 | `.claude/conda-env` | raw env name |
+| 2 | `environment.yml` | `name:` |
+| 3 | `conda-lock.yml` | `name:` |
+| 4 | `pyproject.toml` | `[tool.conda] env = "..."` |
+| 5 | `setup.cfg` | `[tool:conda] env = ...` |
+| 6 | `.python-version` | version → name match |
+| 7 | auto | only non-base env |
+
+---
+
+## Step 3 — Execute Python
+
+### Windows
+
+```cmd
+REM CMD — always use --no-capture-output for real-time output
+conda run -n myenv --no-capture-output python script.py
+
+REM PowerShell — same flag required
+conda run -n myenv --no-capture-output python script.py
+
+REM Git Bash — works without the flag, but adding it is safe
+conda run -n myenv --no-capture-output python script.py
 ```
+
+> **Why `--no-capture-output` on Windows?** Without it, `conda run` buffers all stdout/stderr until the process exits, making long-running scripts appear frozen.
+
+### Linux / macOS
 
 ```bash
-# Extract env name
-grep "^name:" environment.yml | awk '{print $2}'
-```
+# Standard execution
+conda run -n myenv python script.py
 
-### Priority 3: `pyproject.toml`
-
-Check if `{project_dir}/pyproject.toml` exists and look for conda-related configuration.
-
-```toml
-# pyproject.toml
-[tool.conda]
-env = "myenv"     # <-- use this if present
-```
-
-If no explicit conda config, note the `requires-python` version to help identify a matching environment.
-
-### Priority 4: Auto-detect via helper script (Fallback)
-
-When no configuration files are found, run the detection script:
-
-```bash
-python /path/to/skills/anaconda/scripts/detect_conda_env.py --project-dir /path/to/project
-```
-
-The script returns JSON with available environments and a suggestion. If there is exactly one non-`base` environment, use it automatically. Otherwise, **ask the user** to choose from the listed environments.
-
-## Execution Format
-
-Always use `conda run` to execute Python files. This does not require activating the environment and works safely in non-interactive shells:
-
-```bash
-# Basic execution
-conda run -n {env_name} python script.py
-
-# With arguments
-conda run -n {env_name} python script.py arg1 arg2
+# With script arguments
+conda run -n myenv python script.py arg1 arg2
 
 # Run a module
-conda run -n {env_name} python -m pytest
+conda run -n myenv python -m pytest
 
-# Run with environment variables
-conda run -n {env_name} --no-capture-output python script.py
+# Real-time output (optional on Unix, but harmless)
+conda run -n myenv --no-capture-output python script.py
 ```
 
-> **Note**: Use `--no-capture-output` if the script produces real-time output (progress bars, live logs) that should be visible immediately.
+### WSL (Windows Subsystem for Linux)
+
+WSL runs a Linux environment but lives on a Windows machine. Use the **Linux** conda installation inside WSL, not the Windows one:
+
+```bash
+# Inside WSL terminal — use the Linux conda path
+~/anaconda3/bin/conda run -n myenv python script.py
+
+# If conda is on PATH inside WSL:
+conda run -n myenv python script.py
+```
+
+> Do **not** call `C:\Users\...\conda.exe` from inside WSL — use the Linux binary.
+
+### Shell-activation fallback (conda < 4.6 only)
+
+If `conda run` is unavailable, use shell-specific activation:
+
+| Shell | Command |
+|---|---|
+| CMD | `conda activate myenv && python script.py` |
+| PowerShell | `conda activate myenv` then `python script.py` |
+| Git Bash | `source activate myenv && python script.py` |
+| bash / zsh | `source activate myenv && python script.py` |
+| fish | `conda activate myenv; and python script.py` |
+
+---
+
+## Jupyter Notebook Execution
+
+1. Check the notebook's kernelspec to infer the environment:
+   ```json
+   "metadata": { "kernelspec": { "display_name": "Python (myenv)" } }
+   ```
+
+2. Execute (all platforms):
+   ```bash
+   conda run -n myenv jupyter nbconvert --to notebook --execute notebook.ipynb --output out.ipynb
+   ```
+   On Windows add `--no-capture-output` before `jupyter`.
+
+3. Or suggest the user open it in VS Code / JupyterLab with the correct kernel.
+
+---
+
+## Environment Missing: Auto-Fix
+
+When `env_exists: false`, use the `suggested_fix` from the script output. Quick reference:
+
+| Situation | Fix |
+|---|---|
+| `environment.yml` exists | `{conda_exe} env create -f environment.yml` |
+| No config file | `{conda_exe} create -n {env_name} python=3.11` |
+| No env detected | `{conda_exe} env list` → ask user to choose |
+
+---
+
+## Package Dependency Check (on ImportError)
+
+```bash
+# 1. Check if installed
+{conda_exe} run -n myenv pip show {package}
+
+# 2. Install — try conda first, pip as fallback
+{conda_exe} install -n myenv {package}
+{conda_exe} run -n myenv pip install {package}
+```
+
+---
 
 ## After Detection: Save for Future Use
 
-Once you have confirmed the correct environment, offer to save it so Claude remembers next time:
-
-**Option A**: Create `.claude/conda-env` (recommended):
 ```bash
-mkdir -p .claude
-echo "myenv" > .claude/conda-env
+# Create .claude/conda-env  (Linux/macOS/Git Bash)
+mkdir -p .claude && echo "myenv" > .claude/conda-env
+
+# Windows CMD
+mkdir .claude 2>nul & echo myenv > .claude\conda-env
+
+# Windows PowerShell
+New-Item -ItemType Directory -Force .claude | Out-Null
+"myenv" | Set-Content .claude\conda-env
 ```
 
-**Option B**: Add to `CLAUDE.md`:
-```markdown
-## Environment
-Run Python files using conda environment: `myenv`
-Example: `conda run -n myenv python script.py`
-```
+---
 
 ## Quick Reference
 
 | Scenario | Command |
 |---|---|
-| Run a script | `conda run -n myenv python main.py` |
-| List all envs | `conda env list` |
-| Check env contents | `conda run -n myenv pip list` |
-| Check Python version | `conda run -n myenv python --version` |
-| Create env from file | `conda env create -f environment.yml` |
-| Export env | `conda env export -n myenv > environment.yml` |
+| Run a script (Linux/macOS) | `{conda_exe} run -n myenv python main.py` |
+| Run a script (Windows) | `{conda_exe} run -n myenv --no-capture-output python main.py` |
+| Run a notebook | `{conda_exe} run -n myenv jupyter nbconvert --to notebook --execute nb.ipynb` |
+| List all envs | `{conda_exe} env list` |
+| Check env contents | `{conda_exe} run -n myenv pip list` |
+| Create env from file | `{conda_exe} env create -f environment.yml` |
+| Create env manually | `{conda_exe} create -n myenv python=3.11` |
+| Install package | `{conda_exe} install -n myenv numpy` |
+| Export env | `{conda_exe} env export -n myenv > environment.yml` |
+
+---
 
 ## Troubleshooting
 
-**Environment not found**:
-```bash
-conda env list  # verify the environment name exists
+### conda / mamba not found
+
+**Windows** — try full paths:
+```cmd
+%USERPROFILE%\anaconda3\Scripts\conda run -n myenv python script.py
+%USERPROFILE%\miniconda3\Scripts\conda run -n myenv python script.py
+%ProgramData%\miniforge3\Scripts\mamba run -n myenv python script.py
 ```
 
-**Import errors after correct env selected**:
+**macOS (Apple Silicon)** — Homebrew installs under `/opt/homebrew`:
 ```bash
-conda run -n myenv pip list | grep package_name  # check if package is installed
-conda run -n myenv pip install package_name       # install if missing
+/opt/homebrew/anaconda3/bin/conda run -n myenv python script.py
+/opt/homebrew/miniforge3/bin/mamba run -n myenv python script.py
 ```
 
-**`conda run` not available** (old conda version):
+**Linux**:
 ```bash
-conda --version  # should be 4.6+
+~/anaconda3/bin/conda run -n myenv python script.py
+/opt/conda/bin/conda run -n myenv python script.py
+```
+
+### Environment not found
+
+```bash
+{conda_exe} env list
+# If environment.yml exists:
+{conda_exe} env create -f environment.yml
+```
+
+### Output appears frozen / no output on Windows
+
+```cmd
+conda run -n myenv --no-capture-output python script.py
+```
+
+### `conda run` command not found (conda < 4.6)
+
+```bash
+conda --version   # must be 4.6+
 conda update conda
+# Or install mamba which always has 'run':
+conda install -n base -c conda-forge mamba
 ```
 
-**Conda not in PATH**:
+### Import errors after correct env selected
+
 ```bash
-# Try common installation paths on Windows
-"C:/Users/{username}/anaconda3/Scripts/conda" run -n myenv python script.py
-"C:/Users/{username}/miniconda3/Scripts/conda" run -n myenv python script.py
+{conda_exe} run -n myenv pip show {package}
+{conda_exe} install -n myenv {package}
+{conda_exe} run -n myenv pip install {package}
+```
+
+### PowerShell execution policy blocks conda
+
+```powershell
+Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+# Re-initialise conda for PowerShell:
+conda init powershell
 ```
